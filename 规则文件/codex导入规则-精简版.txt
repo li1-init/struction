@@ -1,0 +1,168 @@
+Codex 接入第三方中转规则（精简版）
+修订日期：2026-11-16
+
+一、名称和标识规则
+
+1. `model` 字段必须使用用户提供的 API Key 访问目标 URL 后返回的原始模型 ID，逐字一致。
+2. `model_reasoning_effort` 以及模型允许的推理强度，只能使用同一次认证请求返回的该模型元数据中明确列出的值。
+3. 不得从 Codex 内置模型目录、旧的 `config.toml`、旧的 `models.json`、其他中转站、聊天记录或模型名称猜测中补充模型和推理强度。
+4. 不要把 `(lr)`、`(fyh)` 等自定义标识追加到 `model` 字段，也不要写进实际请求的模型名。
+5. 供应商标签只允许使用 `fyh` 和 `lr`，只用于配置文件、备忘录和文件名中区分配置，不改变真实模型 ID。
+6. 供应商标签不等于 Codex 左下角显示的账号姓名。左下角姓名来自 ChatGPT 账号资料或登录令牌，无法通过 `config.toml` 修改；需要改名时在 ChatGPT 账号设置中改。
+
+二、接入前验证
+
+必须先验证密钥和模型列表，成功后才能改配置。
+
+    curl.exe -s -H "Authorization: Bearer <KEY>" https://<站点>/v1/models
+
+继续条件：
+
+- HTTP 状态为 200。
+- 返回结果包含模型列表，并记录每个要导入模型的原始 `id`。
+- 如果要设置推理强度，返回的同一个模型对象或元数据必须明确列出允许的推理强度；只记录这些返回值。
+- 如果接口没有返回推理强度，不得自行写入 `low`、`medium`、`high`、`xhigh` 等值。此时省略 `model_reasoning_effort`；如果 Codex 或中转站要求该字段，则停止配置并报告“接口没有返回推理强度”。
+- `models.json` 只能由这次认证请求的返回结果生成或筛选，不能保留旧配置中的额外模型。
+
+常见失败：
+
+- `API_KEY_DISABLED`：密钥被禁用。
+- `INVALID_API_KEY`：密钥错误或已失效。
+- 没有模型 ID：不要继续写入 Codex 配置。
+
+三、备份
+
+以下命令适用于 PowerShell。每次修改前都生成带时间戳的备份。
+
+    $codexDir = Join-Path $env:USERPROFILE ".codex"
+    $stamp = Get-Date -Format "yyyyMMdd-HHmmss"
+    Copy-Item (Join-Path $codexDir "config.toml") (Join-Path $codexDir "config.toml.bak-$stamp")
+    Copy-Item (Join-Path $codexDir "auth.json") (Join-Path $codexDir "auth.json.bak-$stamp")
+
+备份至少包括 `config.toml` 和 `auth.json`。
+
+API 密钥不要写入规则文件、代码仓库或聊天记录，规则文件只保留 `<KEY>` 占位符。
+
+四、写入 config.toml
+
+顶层配置必须放在文件最前面，且在所有 `[表]` 配置之前：
+
+    model = "<原始模型ID>"
+    model_provider = "<fyh 或 lr>"
+    model_reasoning_effort = "<该模型从接口返回且明确支持的推理强度>"
+
+文件末尾加入中转供应商配置：
+
+    [model_providers.<fyh 或 lr>]
+    name = "<fyh 或 lr>"
+    base_url = "<站点根地址>"
+    wire_api = "responses"
+    env_key = "CODEX_FYH_KEY" 或 "CODEX_LR_KEY"
+
+注意：
+
+- `model` 必须替换为本次 API Key 请求返回的原始模型 ID。
+- `model_reasoning_effort` 只能填写本次返回的该模型支持值；接口没有返回时删除这一行，不得使用 Codex 默认值或旧配置值。
+- 写入前必须逐项核对：`model` 在本次返回的模型 ID 白名单中，推理强度在本次返回的该模型推理强度白名单中。
+- `base_url` 必须填写已经验证过的地址。优先验证站点根地址；如果该中转站明确要求带 `/v1`，并且带 `/v1` 的 `/v1/models` 与 `codex exec` 都验证通过，则保留 `/v1`。不能凭猜测添加或删除 `/v1`。
+- 不要重复添加同名的 `[model_providers.fyh]` 或 `[model_providers.lr]` 段。
+- 清理旧配置时，只删除旧的第三方中转模型、供应商段和对应的旧环境变量；除非要完全切换到中转密钥，不要删除官方登录用的 `auth.json`。
+
+五、设置密钥环境变量
+
+PowerShell：
+
+    [Environment]::SetEnvironmentVariable("CODEX_FYH_KEY", "<KEY>", "User")
+    [Environment]::SetEnvironmentVariable("CODEX_LR_KEY", "<KEY>", "User")
+
+只允许使用两组标签和对应的环境变量：`fyh` 对应 `CODEX_FYH_KEY`，`lr` 对应 `CODEX_LR_KEY`。这样切换供应商时不会把上次的密钥误带到本次配置。
+
+设置完成后必须完全退出并重新打开 Codex 桌面版或终端，使新的用户环境变量生效。
+
+六、验证调用
+
+    codex exec "Reply with exactly: OK"
+
+输出正好为 `OK` 且没有认证错误时，才算接入成功。
+
+七、排错
+
+- `401 API_KEY_REQUIRED`：Codex 没带上密钥。检查 `env_key` 名称、用户环境变量和应用重启状态。
+- `401 API_KEY_DISABLED`：密钥被禁用，在中转站启用或更换密钥。
+- `401 INVALID_API_KEY`：密钥错误、截断或已失效。
+- `404 model_not_found`：模型 ID 错误，检查是否误加了 `(lr)` 或 `(fyh)` 后缀。
+- `404`：先核对 Codex 实际请求路径和中转站接口文档；只能使用经过 `/v1/models` 与实际调用验证的地址，不能仅凭猜测改为带或不带 `/v1` 的地址。
+- 模型元数据警告：请求已成功返回时通常不影响调用。
+
+八、标准执行顺序
+
+1. 读取当前 `config.toml`，确认旧的模型和供应商配置。
+2. 用新密钥验证目标 URL 的 `/v1/models`，建立本次模型 ID 白名单和推理强度白名单。
+3. 备份 `config.toml` 和 `auth.json`。
+4. 删除旧的第三方中转配置，保留官方登录信息。
+5. 只写入白名单中的模型 ID、返回的推理强度、`model_provider` 和 `[model_providers.fyh]` 或 `[model_providers.lr]`。
+6. 按标签设置用户环境变量：`fyh` 使用 `CODEX_FYH_KEY`，`lr` 使用 `CODEX_LR_KEY`。
+7. 重启 Codex 桌面版或终端。
+8. 执行 `codex exec "Reply with exactly: OK"`。
+9. 登录中转站控制台查看余额。
+10. 记录本次使用的标签（`fyh` 或 `lr`）、返回的原始模型 ID、返回的推理强度、验证时间和验证结果。
+
+九、注意事项
+
+- 余额不能通过模型接口自动确认，必须登录对应中转站控制台查看。
+- 本规则不包含可用密钥，不能仅凭本文件确认当前余额或密钥状态。
+- 站点模型、密钥状态和接口行为可能变化，每次实际接入前都要重新执行“接入前验证”。
+
+十、同名模型的区分方案（只使用 `fyh` 和 `lr`）
+
+当两个中转站返回相同的模型 ID（例如都返回 `gpt-6-astra`）时，只使用下面两个固定标签：
+
+- 上次配置：`fyh`
+- 本次配置：`lr`
+
+两个标签只能写在 `model_provider`、`[model_providers.fyh]`、`[model_providers.lr]`、profile 文件名、环境变量名和模型显示名中。不得再增加第三个标签。
+
+`model` 和模型目录里的 `slug` 始终填写 `/v1/models` 返回的原始 ID，例如 `gpt-6-astra`。标签只能放在 `display_name` 中：
+
+       slug = "gpt-6-astra"
+       display_name = "GPT-6 Astra (fyh)"
+
+       slug = "gpt-6-astra"
+       display_name = "GPT-6 Astra (lr)"
+
+这样界面能区分上次和本次配置，而实际请求仍发送合法的 `gpt-6-astra`。如果要求 Codex 当前只显示本次配置，活动中的 `config.toml` 只保留 `lr` 段；`fyh` 只作为上次配置的备份或 profile。切换回上次配置时，再将活动配置切换为 `fyh`。
+
+十一、左下角固定显示“钰涵”
+
+左下角姓名来自 ChatGPT/OpenAI 账号资料或登录令牌，不来自 `config.toml`、`model_provider` 或中转站别名。要显示“钰涵”，需要在 ChatGPT/OpenAI 账号资料中把显示名称改为 `钰涵`，保存后完全退出并重新打开 Codex；如果仍显示旧名称，再退出账号并重新登录。中转站配置只能改变模型和供应商，不能强制修改左下角账号姓名。
+
+十二、本次规则更新记录（2026-11-16）
+
+- 标签约定固定为：上次配置使用 `fyh`，本次配置使用 `lr`。
+- 相同模型的显示名格式固定为 `模型名 (fyh)` 或 `模型名 (lr)`。
+- `model`、`slug` 和实际请求中的模型 ID 保持原始值，不添加标签。
+- 模型 ID 和推理强度的唯一来源是本次 API Key 访问目标 URL 返回的模型列表及其元数据；旧配置和 Codex 内置目录不能作为来源。
+- 已验证原始模型 ID `gpt-6-astra` 可以正常调用，`codex exec` 返回精确的 `OK`。
+- 密钥必须分别放在 `CODEX_FYH_KEY` 或 `CODEX_LR_KEY` 用户环境变量中；规则文件和聊天记录不得写入密钥。
+- 已生成备份：`config.toml.bak-20261116-093613`、`auth.json.bak-20261116-093613`、`models.json.bak-20261116-093613`。
+- `codex doctor` 配置解析通过，`codex exec` 实际调用返回精确的 `OK`。
+- 修改后必须完全退出并重新打开 Codex 桌面版，才能让桌面进程加载新的配置和模型目录。
+
+说明：旧会话/rollout 历史中仍可能出现过去的供应商名称，那些是历史记录，不属于当前活动配置。删除历史会话是另一项破坏性操作，不能为了清理配置而顺带删除。
+
+十三、给其他 AI 的标准执行模板
+
+1. 读取 `config.toml`、`models.json` 和用户环境变量名称，先判断当前活动标签是 `fyh` 还是 `lr`。
+2. 使用用户提供的 API Key 访问目标 URL 的 `/v1/models`，保存原始响应；不得使用其他 URL、旧缓存或内置模型目录代替。
+3. 备份 `config.toml`、`auth.json` 和 `models.json`。
+4. 从这次认证响应中提取模型 ID 白名单，以及每个模型明确返回的推理强度白名单；没有返回的值不能导入。
+5. 只删除旧的第三方供应商段、旧模型目录条目和旧环境变量；保留官方登录用的 `auth.json`。
+6. 只能选择 `fyh` 或 `lr` 作为本次配置标签；在 `config.toml` 中设置白名单中的原始 `model`、白名单中的 `model_reasoning_effort`（如果接口返回）、对应的 `model_provider` 和 `[model_providers.fyh]` 或 `[model_providers.lr]`；密钥使用对应的 `env_key`，不要写入 TOML。
+7. 在模型目录中只把 `display_name` 写成 `模型名 (fyh)` 或 `模型名 (lr)`，保持 `slug` 原样，并删除本次响应中不存在的模型。
+8. 逐项复核配置：每个 `model` 都存在于本次响应，每个推理强度都存在于该模型的本次响应元数据；任一项不匹配就停止。
+9. 完全重启 Codex 后运行：
+
+       codex doctor
+       codex exec --skip-git-repo-check --ephemeral "Reply with exactly: OK"
+
+10. 只有在配置解析通过且调用返回精确 `OK` 后，才记录本次标签（`fyh` 或 `lr`）、本次响应中的原始模型 ID、推理强度、验证时间和结果。
